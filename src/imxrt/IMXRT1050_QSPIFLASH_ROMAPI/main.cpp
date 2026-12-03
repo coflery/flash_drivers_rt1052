@@ -19,12 +19,20 @@
 /*******************************************************************************
  * Definitions
  ******************************************************************************/
+/* Scratch LUT slot used to run IP commands */
+#define NOR_CMD_LUT_FOR_IP_CMD    1U
+/* Upper bound for the erase/program busy polling loop */
+#define FLASH_BUSY_POLL_LIMIT     2000000U
+/* Status register bit 0: WIP (write in progress) */
+#define FLASH_STATUS_BUSY         0x01U
+
 /*******************************************************************************
  * Prototypes
  ******************************************************************************/
 /* Get FlexSPI NOR Configuration Block */
 void FLEXSPI_NorFlash_GetConfig(flexspi_nor_config_t *config);
 void error_trap(void);
+static status_t flexspi_nor_erase_block(uint32_t address);
 
 #pragma region Functions from the SDK
 /*******************************************************************************
@@ -81,6 +89,89 @@ void FLEXSPI_NorFlash_GetConfig(flexspi_nor_config_t *config)
     config->memConfig.lookupTable[4 * NOR_CMD_LUT_SEQ_IDX_READSTATUS_XPI] = FSL_ROM_FLEXSPI_LUT_SEQ(CMD_SDR, FLEXSPI_1PAD, 0x01, WRITE_SDR, FLEXSPI_1PAD, 8);
 }
 
+/*
+ * The RT1050 boot ROM does not expose a block-erase API
+ * (FSL_ROM_FLEXSPINOR_API_HAS_FEATURE_ERASE_BLOCK == 0), so
+ * ROM_FLEXSPI_NorFlash_Erase() always erases 4 KB sectors.  For a large image
+ * this dominates the programming time.  Run the 64 KB block-erase sequence
+ * (0xD8, already present in the LUT at NOR_CMD_LUT_SEQ_IDX_ERASEBLOCK) through
+ * the ROM's generic command interface instead.
+ */
+static status_t flexspi_nor_update_ip_lut(uint32_t seqId)
+{
+	return ROM_FLEXSPI_NorFlash_UpdateLut(FlexSpiInstance,
+	                                      NOR_CMD_LUT_FOR_IP_CMD,
+	                                      &norConfig.memConfig.lookupTable[4U * seqId],
+	                                      1U);
+}
+
+static status_t flexspi_nor_run_ip_command(uint32_t address, uint32_t *rxBuffer, uint32_t rxSize)
+{
+	flexspi_xfer_t xfer;
+
+	memset(&xfer, 0, sizeof(xfer));
+	xfer.operation  = (rxBuffer != NULL) ? kFLEXSPIOperation_Read
+	                                     : kFLEXSPIOperation_Command;
+	xfer.baseAddress = address;
+	xfer.seqId       = NOR_CMD_LUT_FOR_IP_CMD;
+	xfer.seqNum      = 1U;
+	xfer.rxBuffer    = rxBuffer;
+	xfer.rxSize      = rxSize;
+
+	return ROM_FLEXSPI_NorFlash_CommandXfer(FlexSpiInstance, &xfer);
+}
+
+static status_t flexspi_nor_write_enable(void)
+{
+	status_t status = flexspi_nor_update_ip_lut(NOR_CMD_LUT_SEQ_IDX_WRITEENABLE);
+	if (status != kStatus_Success)
+		return status;
+
+	return flexspi_nor_run_ip_command(0U, NULL, 0U);
+}
+
+static status_t flexspi_nor_wait_ready(void)
+{
+	uint32_t timeout  = FLASH_BUSY_POLL_LIMIT;
+	uint32_t statusReg = 0U;
+	status_t status = flexspi_nor_update_ip_lut(NOR_CMD_LUT_SEQ_IDX_READSTATUS);
+	if (status != kStatus_Success)
+		return status;
+
+	while (timeout--)
+	{
+		status = flexspi_nor_run_ip_command(0U, &statusReg, sizeof(statusReg));
+		if (status != kStatus_Success)
+			return status;
+
+		if ((statusReg & FLASH_STATUS_BUSY) == 0U)
+			return kStatus_Success;
+	}
+
+	return kStatus_Timeout;
+}
+
+static status_t flexspi_nor_erase_block(uint32_t address)
+{
+	status_t status = flexspi_nor_wait_ready();
+	if (status != kStatus_Success)
+		return status;
+
+	status = flexspi_nor_write_enable();
+	if (status != kStatus_Success)
+		return status;
+
+	status = flexspi_nor_update_ip_lut(NOR_CMD_LUT_SEQ_IDX_ERASEBLOCK);
+	if (status != kStatus_Success)
+		return status;
+
+	status = flexspi_nor_run_ip_command(address, NULL, 0U);
+	if (status != kStatus_Success)
+		return status;
+
+	return flexspi_nor_wait_ready();
+}
+
 void error_trap(void)
 {
 	debug_printfn("ERROR: TRAP");
@@ -121,14 +212,45 @@ WorkAreaInfo FLASHPlugin_FindWorkArea(void *endOfStack)
 
 int FLASHPlugin_EraseSectors(unsigned firstSector, unsigned sectorCount)
 {
-	debug_printf("Erase: sector=%u, count=%u, addr=0x%08lX, ",
-		firstSector, sectorCount, firstSector * norConfig.sectorSize);
-	
-	status_t status = ROM_FLEXSPI_NorFlash_Erase(FlexSpiInstance, &norConfig, firstSector * norConfig.sectorSize, sectorCount * norConfig.sectorSize);
-	if (status != kStatus_Success)
-		error_trap();
+	uint32_t address    = firstSector * norConfig.sectorSize;
+	uint32_t endAddress = address + sectorCount * norConfig.sectorSize;
+	unsigned blockErases = 0U;
+	unsigned sectorErases = 0U;
 
-	debug_printfn("Erase done");
+	debug_printfn("Erase: sector=%u, count=%u, addr=0x%08lX",
+		firstSector, sectorCount, address);
+
+	while (address < endAddress)
+	{
+		status_t status;
+
+		/* Use 64 KB block erase whenever the current address can be covered
+		 * by a whole block; fall back to 4 KB sectors for the unaligned
+		 * head/tail of the range. */
+		if ((address % FLASH_BLOCK_SIZE) == 0U &&
+		    (endAddress - address) >= FLASH_BLOCK_SIZE)
+		{
+			status = flexspi_nor_erase_block(address);
+			address += FLASH_BLOCK_SIZE;
+			blockErases++;
+		}
+		else
+		{
+			status = ROM_FLEXSPI_NorFlash_Erase(FlexSpiInstance, &norConfig,
+			                                    address, norConfig.sectorSize);
+			address += norConfig.sectorSize;
+			sectorErases++;
+		}
+
+		if (status != kStatus_Success)
+			error_trap();
+	}
+
+	ROM_FLEXSPI_NorFlash_ClearCache(FlexSpiInstance);
+
+	debug_printfn("Erase done (%u x %luKB + %u x %luKB)",
+	              blockErases, (unsigned long)(FLASH_BLOCK_SIZE / 1024U),
+	              sectorErases, (unsigned long)(norConfig.sectorSize / 1024U));
 	return sectorCount;
 }
 
